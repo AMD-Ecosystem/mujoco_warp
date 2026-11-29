@@ -133,6 +133,7 @@ def create_solver_context(m: types.Model, d: types.Data) -> SolverContext:
     gauss=wp.empty((nworld,), dtype=float),
     cost=wp.empty((nworld,), dtype=float),
     prev_cost=wp.empty((nworld,), dtype=float),
+    cost_change=wp.empty((nworld,), dtype=float),
     done=wp.empty((nworld,), dtype=bool),
     grad=wp.zeros((nworld, nv_pad), dtype=float),
     grad_dot=wp.empty((nworld,), dtype=float),
@@ -925,8 +926,37 @@ def _compute_efc_eval_pt_3alphas_elliptic(
 # =============================================================================
 
 
+@wp.func
+def _pyramidal_cost_remainder(
+  # In:
+  efcid: int,
+  equality_rows: int,
+  friction_rows: int,
+  weight: float,
+  frictionloss: wp.array[float],
+  residual: float,
+  displacement: float,
+) -> float:
+  """Return a row's cost change after subtracting its linear term at alpha=0."""
+  length = wp.abs(displacement)
+  begin = float(0.0)
+  end = length
+  # Integrate curvature over the portion of the step in the quadratic region.
+  if efcid >= equality_rows + friction_rows:
+    if displacement >= 0.0:
+      end = wp.clamp(-residual, 0.0, length)
+    else:
+      begin = wp.clamp(residual, 0.0, length)
+  elif efcid >= equality_rows:
+    bound = math.safe_div(frictionloss[efcid], weight)
+    origin = wp.where(displacement >= 0.0, residual, -residual)
+    begin = wp.clamp(-bound - origin, 0.0, length)
+    end = wp.clamp(bound - origin, 0.0, length)
+  return 0.5 * weight * (end - begin) * ((length - begin) + (length - end))
+
+
 @cache_kernel
-def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv: bool, is_sparse: bool):
+def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv: bool, is_sparse: bool, center_cost: bool):
   """Factory for iterative linesearch kernel.
 
   Args:
@@ -934,11 +964,13 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
     cone_type: Friction cone type (PYRAMIDAL or ELLIPTIC) for compile-time optimization.
     fuse_jv: Whether to compute jv = J @ search in-kernel (efficient for small nv).
     is_sparse: Use sparse matrix representation for constraint Jacobian.
+    center_cost: Use objective change from alpha=0 for sparse pyramidal Newton.
   """
   LS_ITERATIONS = ls_iterations
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   FUSE_JV = fuse_jv
   IS_SPARSE = is_sparse
+  CENTER_COST = center_cost
 
   # Native snippet for CUDA __syncthreads()
   @wp.func_native(snippet="WP_TILE_SYNC();")
@@ -997,6 +1029,7 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
     ctx_Jaref_out: wp.array2d[float],
     ctx_jv_out: wp.array2d[float],
     ctx_quad_out: wp.array2d[wp.vec3],
+    ctx_cost_change_out: wp.array[float],
   ):
     worldid, tid = wp.tid()
 
@@ -1168,6 +1201,8 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
 
     # add quad_gauss contribution to p0
     p0 = wp.vec3(ctx_quad_gauss[0], ctx_quad_gauss[1], 2.0 * ctx_quad_gauss[2]) + p0_sum[0]
+    if wp.static(CENTER_COST):
+      p0 = wp.vec3(0.0, p0[1], p0[2])
 
     # lo_in at lo_alpha_in = -p0[1] / p0[2]
     lo_alpha_in = -math.safe_div(p0[1], p0[2])
@@ -1212,25 +1247,38 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
         )
       else:
         # direct evaluation for pyramidal cones (no intermediate quad)
-        local_lo_in += _compute_efc_eval_pt(
+        weight = efc_D_in[worldid, efcid]
+        friction = efc_frictionloss_in[worldid]
+        residual = ctx_Jaref_in[worldid, efcid]
+        jv = ctx_jv_in[worldid, efcid]
+        point = _compute_efc_eval_pt(
           efcid,
           lo_alpha_in,
           ne,
           nf,
-          efc_D_in[worldid, efcid],
-          efc_frictionloss_in[worldid],
-          ctx_Jaref_in[worldid, efcid],
-          ctx_jv_in[worldid, efcid],
+          weight,
+          friction,
+          residual,
+          jv,
         )
+        if wp.static(CENTER_COST):
+          remainder = _pyramidal_cost_remainder(efcid, ne, nf, weight, friction, residual, lo_alpha_in * jv)
+          point = wp.vec3(remainder, point[1], point[2])
+        local_lo_in += point
 
     lo_in_tile = wp.tile(local_lo_in, preserve_type=True)
     lo_in_sum = wp.tile_reduce(wp.add, lo_in_tile)
     lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_sum[0]
+    if wp.static(CENTER_COST):
+      # Δcost = alpha * slope(0) + smooth and constraint curvature remainders.
+      change = lo_alpha_in * (p0[1] + lo_alpha_in * ctx_quad_gauss[2]) + lo_in_sum[0][0]
+      lo_in = wp.vec3(change, lo_in[1], lo_in[2])
 
     # accept Newton step if derivative is small and cost improved
     initial_converged = wp.abs(lo_in[1]) < gtol and lo_in[0] < p0[0]
 
     # main iterative loop - skip if already converged
+    cost_change = float(0.0)
     if not initial_converged:
       alpha = float(0.0)
 
@@ -1291,6 +1339,10 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
             )
           else:
             # direct evaluation for pyramidal cones (no intermediate quad)
+            weight = efc_D_in[worldid, efcid]
+            friction = efc_frictionloss_in[worldid]
+            residual = ctx_Jaref_in[worldid, efcid]
+            jv = ctx_jv_in[worldid, efcid]
             r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas(
               efcid,
               lo_next_alpha,
@@ -1298,11 +1350,18 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
               mid_alpha,
               ne,
               nf,
-              efc_D_in[worldid, efcid],
-              efc_frictionloss_in[worldid],
-              ctx_Jaref_in[worldid, efcid],
-              ctx_jv_in[worldid, efcid],
+              weight,
+              friction,
+              residual,
+              jv,
             )
+            if wp.static(CENTER_COST):
+              rem_lo = _pyramidal_cost_remainder(efcid, ne, nf, weight, friction, residual, lo_next_alpha * jv)
+              rem_hi = _pyramidal_cost_remainder(efcid, ne, nf, weight, friction, residual, hi_next_alpha * jv)
+              rem_mid = _pyramidal_cost_remainder(efcid, ne, nf, weight, friction, residual, mid_alpha * jv)
+              r_lo = wp.vec3(rem_lo, r_lo[1], r_lo[2])
+              r_hi = wp.vec3(rem_hi, r_hi[1], r_hi[2])
+              r_mid = wp.vec3(rem_mid, r_mid[1], r_mid[2])
           local_lo += r_lo
           local_hi += r_hi
           local_mid += r_mid
@@ -1331,6 +1390,14 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
         lo_next = gauss_lo + wp.vec3(result[0, 0], result[1, 0], result[2, 0])
         hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
         mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
+        if wp.static(CENTER_COST):
+          linear, smooth_quad = p0[1], ctx_quad_gauss[2]
+          lo_change = lo_next_alpha * (linear + lo_next_alpha * smooth_quad) + result[0, 0]
+          hi_change = hi_next_alpha * (linear + hi_next_alpha * smooth_quad) + result[0, 1]
+          mid_change = mid_alpha * (linear + mid_alpha * smooth_quad) + result[0, 2]
+          lo_next = wp.vec3(lo_change, lo_next[1], lo_next[2])
+          hi_next = wp.vec3(hi_change, hi_next[1], hi_next[2])
+          mid = wp.vec3(mid_change, mid[1], mid[2])
 
         # bracket swapping
         # swap lo:
@@ -1365,11 +1432,19 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
         lo_better = lo[0] < hi[0]
         alpha = wp.where(improved and lo_better, lo_alpha, alpha)
         alpha = wp.where(improved and not lo_better, hi_alpha, alpha)
+        if wp.static(CENTER_COST):
+          cost_change = wp.where(improved, wp.min(lo[0], hi[0]), cost_change)
 
         if ls_done:
           break
     else:
       alpha = lo_alpha_in
+      if wp.static(CENTER_COST):
+        cost_change = lo_in[0]
+
+    if wp.static(CENTER_COST):
+      if tid == 0:
+        ctx_cost_change_out[worldid] = cost_change
 
     # qacc and Ma update
     for dofid in range(tid, nv, wp.block_dim()):
@@ -1383,6 +1458,12 @@ def linesearch_iterative(ls_iterations: int, cone_type: types.ConeType, fuse_jv:
   return kernel
 
 
+def _uses_centered_cost(m: types.Model) -> bool:
+  return (
+    m.is_sparse and m.opt.solver == types.SolverType.NEWTON and m.opt.cone == types.ConeType.PYRAMIDAL and not m.opt.ls_parallel
+  )
+
+
 def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fuse_jv: bool):
   """Iterative linesearch with parallel reductions over efc rows and dofs.
 
@@ -1393,7 +1474,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
     fuse_jv: Whether jv is computed in-kernel (True) or pre-computed (False).
   """
   wp.launch_tiled(
-    linesearch_iterative(m.opt.ls_iterations, m.opt.cone, fuse_jv, m.is_sparse),
+    linesearch_iterative(m.opt.ls_iterations, m.opt.cone, fuse_jv, m.is_sparse, _uses_centered_cost(m)),
     dim=d.nworld,
     inputs=[
       m.nv,
@@ -1427,7 +1508,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       ctx.quad,
       ctx.done,
     ],
-    outputs=[d.qacc, d.efc.Ma, ctx.Jaref, ctx.jv, ctx.quad],
+    outputs=[d.qacc, d.efc.Ma, ctx.Jaref, ctx.jv, ctx.quad, ctx.cost_change],
     block_dim=m.block_dim.linesearch_iterative,
   )
 
@@ -3272,6 +3353,33 @@ def solve_search_update(
   wp.atomic_add(ctx_search_dot_out, worldid, search * search)
 
 
+@wp.func
+def _finish_solver_iteration(
+  # Model:
+  nv: int,
+  opt_tolerance: wp.array[float],
+  opt_iterations: int,
+  stat_meaninertia: wp.array[float],
+  # In:
+  worldid: int,
+  grad_dot: float,
+  cost_decrease: float,
+  # Data out:
+  solver_niter_out: wp.array[int],
+  # Out:
+  nsolving_out: wp.array[int],
+  ctx_done_out: wp.array[bool],
+):
+  solver_niter_out[worldid] += 1
+  tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
+  meaninertia = stat_meaninertia[worldid % stat_meaninertia.shape[0]]
+  improvement = _rescale(nv, meaninertia, cost_decrease)
+  gradient = _rescale(nv, meaninertia, wp.sqrt(grad_dot))
+  if improvement < tolerance or gradient < tolerance or solver_niter_out[worldid] == opt_iterations:
+    ctx_done_out[worldid] = True
+    wp.atomic_add(nsolving_out, 0, -1)
+
+
 @wp.kernel
 def solve_done(
   # Model:
@@ -3295,18 +3403,54 @@ def solve_done(
   if ctx_done_in[worldid]:
     return
 
-  solver_niter_out[worldid] += 1
-  tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
-  meaninertia = stat_meaninertia[worldid % stat_meaninertia.shape[0]]
+  _finish_solver_iteration(
+    nv,
+    opt_tolerance,
+    opt_iterations,
+    stat_meaninertia,
+    worldid,
+    ctx_grad_dot_in[worldid],
+    ctx_prev_cost_in[worldid] - ctx_cost_in[worldid],
+    solver_niter_out,
+    nsolving_out,
+    ctx_done_out,
+  )
 
-  improvement = _rescale(nv, meaninertia, ctx_prev_cost_in[worldid] - ctx_cost_in[worldid])
-  gradient = _rescale(nv, meaninertia, wp.sqrt(ctx_grad_dot_in[worldid]))
-  done = (improvement < tolerance) or (gradient < tolerance)
-  if done or solver_niter_out[worldid] == opt_iterations:
-    # if the solver has converged or the maximum number of iterations has been reached then
-    # mark this world as done and remove it from the number of unconverged worlds
-    ctx_done_out[worldid] = True
-    wp.atomic_add(nsolving_out, 0, -1)
+
+@wp.kernel
+def solve_done_cost_change(
+  # Model:
+  nv: int,
+  opt_tolerance: wp.array[float],
+  opt_iterations: int,
+  stat_meaninertia: wp.array[float],
+  # In:
+  ctx_grad_dot_in: wp.array[float],
+  ctx_cost_change_in: wp.array[float],
+  ctx_done_in: wp.array[bool],
+  # Data out:
+  solver_niter_out: wp.array[int],
+  # Out:
+  nsolving_out: wp.array[int],
+  ctx_done_out: wp.array[bool],
+):
+  worldid = wp.tid()
+
+  if ctx_done_in[worldid]:
+    return
+
+  _finish_solver_iteration(
+    nv,
+    opt_tolerance,
+    opt_iterations,
+    stat_meaninertia,
+    worldid,
+    ctx_grad_dot_in[worldid],
+    -ctx_cost_change_in[worldid],
+    solver_niter_out,
+    nsolving_out,
+    ctx_done_out,
+  )
 
 
 @event_scope
@@ -3378,8 +3522,10 @@ def _solver_iteration(
     outputs=[ctx.search, ctx.search_dot],
   )
 
+  centered = _uses_centered_cost(m)
+  cost = [ctx.cost_change] if centered else [ctx.cost, ctx.prev_cost]
   wp.launch(
-    solve_done,
+    solve_done_cost_change if centered else solve_done,
     dim=d.nworld,
     inputs=[
       m.nv,
@@ -3387,8 +3533,7 @@ def _solver_iteration(
       m.opt.iterations,
       m.stat.meaninertia,
       ctx.grad_dot,
-      ctx.cost,
-      ctx.prev_cost,
+      *cost,
       ctx.done,
     ],
     outputs=[d.solver_niter, nsolving, ctx.done],
