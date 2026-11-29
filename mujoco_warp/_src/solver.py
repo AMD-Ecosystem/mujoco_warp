@@ -2906,7 +2906,8 @@ def _cholesky_factorize_solve(m: types.Model, d: types.Data, ctx: SolverContext,
   # Lane-cooperative batched kernel: one 64-lane wavefront per world. Handles the
   # full nv (dense AND former blocked regime) as long as nv fits the wavefront (<=64),
   # reading only the upper triangle of ctx.h (so no padding_h/hfactor needed).
-  if _USE_BATCHED_CHOLESKY and m.nv <= _BATCHED_CHOLESKY_MAX_DIM:
+  # Warp's CPU tiled launches have one lane and cannot run the cooperative solve.
+  if _USE_BATCHED_CHOLESKY and m.nv <= _BATCHED_CHOLESKY_MAX_DIM and not wp.get_device().is_cpu:
     wp.launch_tiled(
       batched_cholesky_factorize_solve(m.nv, m.nv_pad),
       dim=d.nworld,
