@@ -3039,7 +3039,7 @@ def _factor_solve_i_dense(
   L: wp.array3d[float],
 ):
   for tile in m.M_tiles:
-    if _USE_BATCHED_CHOLESKY and tile.size <= _BATCHED_CHOLESKY_MAX_DIM:
+    if _USE_BATCHED_CHOLESKY and tile.size <= _BATCHED_CHOLESKY_MAX_DIM and not wp.get_device().is_cpu:
       wp.launch_tiled(
         batched_factor_solve_i(tile.size),
         dim=(d.nworld, tile.adr.size),
