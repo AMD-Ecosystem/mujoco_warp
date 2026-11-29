@@ -2124,6 +2124,7 @@ class SolverContext:
   gauss: wp.array[float]
   cost: wp.array[float]
   prev_cost: wp.array[float]
+  cost_change: wp.array[float]  # selected Newton line-search step, relative to alpha=0
   done: wp.array[bool]
   grad: wp.array2d[float]
   grad_dot: wp.array[float]
